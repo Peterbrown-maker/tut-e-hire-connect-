@@ -1,10 +1,17 @@
-import { Link, useParams } from "react-router-dom";
+import { useState, useEffect } from "react";
+import { Link, useParams, useNavigate } from "react-router-dom";
 import { Navigation } from "@/components/Navigation";
 import { Footer } from "@/components/Footer";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Clock, MapPin, DollarSign, Briefcase, Calendar, ChevronLeft, FileText } from "lucide-react";
+import { Clock, MapPin, DollarSign, Briefcase, Calendar, ChevronLeft, FileText, Loader2 } from "lucide-react";
+import { useToast } from "@/hooks/use-toast";
+import { Job } from "@/lib/api";
+import { JobService } from "@/services/jobService";
+import { ApplicationService } from "@/services/applicationService";
+import { AuthService } from "@/services/authService";
+import { ApplicationForm } from "@/components/ApplicationForm";
 
 // Mock data - will be replaced with API call
 const mockJob = {
@@ -44,16 +51,20 @@ const JobDetail = () => {
   const { toast } = useToast();
   const [job, setJob] = useState<Job | null>(null);
   const [loading, setLoading] = useState(true);
-  const [applying, setApplying] = useState(false);
+  const [currentUser, setCurrentUser] = useState<any>(null);
 
   useEffect(() => {
-    const fetchJob = async () => {
+    const fetchData = async () => {
       if (!id) return;
 
       try {
         setLoading(true);
-        const jobData = await JobService.getJobById(id);
+        const [jobData, userData] = await Promise.all([
+          JobService.getJobById(id),
+          AuthService.getCurrentUser()
+        ]);
         setJob(jobData);
+        setCurrentUser(userData);
       } catch (error: any) {
         toast({
           title: "Error loading job",
@@ -66,38 +77,10 @@ const JobDetail = () => {
       }
     };
 
-    fetchJob();
+    fetchData();
   }, [id, navigate, toast]);
 
-  const handleApply = async () => {
-    if (!job) return;
 
-    try {
-      setApplying(true);
-      const applicationData = {
-        jobId: job.jobId,
-        qualifications: "Will be updated with actual qualifications",
-        cvPath: "Will be uploaded via S3"
-      };
-
-      await ApplicationService.createApplication(applicationData);
-
-      toast({
-        title: "Application submitted",
-        description: "Your application has been submitted successfully!",
-      });
-
-      navigate('/student/dashboard');
-    } catch (error: any) {
-      toast({
-        title: "Application failed",
-        description: error.response?.data?.message || "Failed to submit application",
-        variant: "destructive",
-      });
-    } finally {
-      setApplying(false);
-    }
-  };
 
   if (loading) {
     return (
@@ -184,7 +167,7 @@ const JobDetail = () => {
               </div>
             </div>
 
-            {/* Apply Button */}
+            {/* Apply Section */}
             <Card className="bg-accent/5 border-accent">
               <CardContent className="p-6">
                 <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
@@ -193,13 +176,31 @@ const JobDetail = () => {
                       Ready to Apply?
                     </h3>
                     <p className="text-sm text-muted-foreground">
-                      Submit your application before {mockJob.deadline}
+                      Submit your application before {new Date(job.deadline).toLocaleDateString()}
                     </p>
                   </div>
-                  <Button size="lg" className="shrink-0">
-                    <FileText className="mr-2 h-5 w-5" />
-                    Apply Now
-                  </Button>
+                  <div className="shrink-0">
+                    {currentUser?.role === 'student' ? (
+                      <ApplicationForm
+                        job={job}
+                        trigger={
+                          <Button size="lg">
+                            <FileText className="mr-2 h-5 w-5" />
+                            Apply Now
+                          </Button>
+                        }
+                      />
+                    ) : currentUser ? (
+                      <div className="text-sm text-muted-foreground">
+                        Only students can apply for positions
+                      </div>
+                    ) : (
+                      <Button size="lg" onClick={() => navigate('/auth')}>
+                        <FileText className="mr-2 h-5 w-5" />
+                        Login to Apply
+                      </Button>
+                    )}
+                  </div>
                 </div>
               </CardContent>
             </Card>
@@ -265,21 +266,33 @@ const JobDetail = () => {
               </CardContent>
             </Card>
 
-            {/* Bottom Apply Button */}
+            {/* Bottom Apply Section */}
             <div className="flex justify-center pt-4">
-              <Button size="lg" className="w-full md:w-auto" onClick={handleApply} disabled={applying}>
-                {applying ? (
-                  <>
-                    <Loader2 className="mr-2 h-5 w-5 animate-spin" />
-                    Applying...
-                  </>
-                ) : (
-                  <>
-                    <FileText className="mr-2 h-5 w-5" />
-                    Apply for this Position
-                  </>
-                )}
-              </Button>
+              {currentUser?.role === 'student' ? (
+                <ApplicationForm
+                  job={job}
+                  trigger={
+                    <Button size="lg" className="w-full md:w-auto">
+                      <FileText className="mr-2 h-5 w-5" />
+                      Apply for this Position
+                    </Button>
+                  }
+                />
+              ) : currentUser ? (
+                <div className="text-center">
+                  <p className="text-muted-foreground mb-2">
+                    Only students can apply for positions
+                  </p>
+                  <Button variant="outline" onClick={() => navigate('/student/applications')}>
+                    View Your Applications
+                  </Button>
+                </div>
+              ) : (
+                <Button size="lg" className="w-full md:w-auto" onClick={() => navigate('/auth')}>
+                  <FileText className="mr-2 h-5 w-5" />
+                  Login to Apply
+                </Button>
+              )}
             </div>
           </div>
         </div>

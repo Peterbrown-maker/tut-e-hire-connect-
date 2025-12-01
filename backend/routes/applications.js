@@ -1,7 +1,8 @@
 const express = require('express');
 const multer = require('multer');
 const path = require('path');
-const { pool } = require('../config/database');
+const admin = require('firebase-admin');
+const { db } = require('../config/database');
 const { logger } = require('../utils/logger');
 const { authenticateToken } = require('../middleware/auth');
 
@@ -67,102 +68,86 @@ router.post('/', authenticateToken, upload.single('cv'), async (req, res) => {
       });
     }
 
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
+    // Check if job exists and is active
+    const jobDoc = await db.collection('jobs').doc(jobId).get();
 
-      // Check if job exists and is active
-      const jobResult = await client.query(
-        'SELECT jobid, deadline, status FROM jobpostings WHERE jobid = $1',
-        [jobId]
-      );
-
-      if (jobResult.rows.length === 0) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({
-          success: false,
-          statusCode: 404,
-          error: 'JOB_NOT_FOUND',
-          message: 'Job not found'
-        });
-      }
-
-      const job = jobResult.rows[0];
-
-      if (job.status !== 'active') {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          success: false,
-          statusCode: 400,
-          error: 'JOB_INACTIVE',
-          message: 'This job is no longer accepting applications'
-        });
-      }
-
-      if (new Date(job.deadline) < new Date()) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          success: false,
-          statusCode: 400,
-          error: 'DEADLINE_PASSED',
-          message: 'Application deadline has passed'
-        });
-      }
-
-      // Check if student already applied
-      const existingApplication = await client.query(
-        'SELECT applicationid FROM applications WHERE jobid = $1 AND studentid = $2',
-        [jobId, req.user.userId]
-      );
-
-      if (existingApplication.rows.length > 0) {
-        await client.query('ROLLBACK');
-        return res.status(409).json({
-          success: false,
-          statusCode: 409,
-          error: 'ALREADY_APPLIED',
-          message: 'You have already applied for this job'
-        });
-      }
-
-      // Insert application
-      const applicationResult = await client.query(
-        `INSERT INTO applications (jobid, studentid, qualifications, cvpath, status, submitteddate, updatedat)
-         VALUES ($1, $2, $3, $4, 'pending', NOW(), NOW())
-         RETURNING applicationid, jobid, studentid, qualifications, cvpath, status, submitteddate, updatedat`,
-        [jobId, req.user.userId, JSON.stringify(qualifications), req.file.path]
-      );
-
-      await client.query('COMMIT');
-
-      const application = applicationResult.rows[0];
-
-      logger.info(`Application submitted: ${application.applicationid} by student ${req.user.userId}`);
-
-      res.status(201).json({
-        success: true,
-        statusCode: 201,
-        data: {
-          application: {
-            applicationId: application.applicationid,
-            jobId: application.jobid,
-            studentId: application.studentid,
-            qualifications: JSON.parse(application.qualifications),
-            cvPath: application.cvpath,
-            status: application.status,
-            submittedDate: application.submitteddate,
-            updatedAt: application.updatedat
-          }
-        },
-        message: 'Application submitted successfully'
+    if (!jobDoc.exists) {
+      return res.status(404).json({
+        success: false,
+        statusCode: 404,
+        error: 'JOB_NOT_FOUND',
+        message: 'Job not found'
       });
-
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
     }
+
+    const jobData = jobDoc.data();
+
+    if (jobData.status !== 'active') {
+      return res.status(400).json({
+        success: false,
+        statusCode: 400,
+        error: 'JOB_INACTIVE',
+        message: 'This job is no longer accepting applications'
+      });
+    }
+
+    if (jobData.deadline && jobData.deadline.toDate() < new Date()) {
+      return res.status(400).json({
+        success: false,
+        statusCode: 400,
+        error: 'DEADLINE_PASSED',
+        message: 'Application deadline has passed'
+      });
+    }
+
+    // Check if student already applied
+    const existingApplication = await db.collection('applications')
+      .where('jobId', '==', jobId)
+      .where('studentId', '==', req.user.userId)
+      .limit(1)
+      .get();
+
+    if (!existingApplication.empty) {
+      return res.status(409).json({
+        success: false,
+        statusCode: 409,
+        error: 'ALREADY_APPLIED',
+        message: 'You have already applied for this job'
+      });
+    }
+
+    // Create application document
+    const applicationData = {
+      jobId,
+      studentId: req.user.userId,
+      qualifications,
+      cvPath: req.file.path,
+      status: 'pending',
+      submittedDate: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    };
+
+    const docRef = await db.collection('applications').add(applicationData);
+
+    logger.info(`Application submitted: ${docRef.id} by student ${req.user.userId}`);
+
+    res.status(201).json({
+      success: true,
+      statusCode: 201,
+      data: {
+        application: {
+          applicationId: docRef.id,
+          jobId,
+          studentId: req.user.userId,
+          qualifications,
+          cvPath: req.file.path,
+          status: 'pending',
+          submittedDate: new Date(),
+          updatedAt: new Date()
+        }
+      },
+      message: 'Application submitted successfully'
+    });
 
   } catch (error) {
     logger.error('Application submission error:', error);
@@ -179,116 +164,93 @@ router.post('/', authenticateToken, upload.single('cv'), async (req, res) => {
 router.get('/', authenticateToken, async (req, res) => {
   try {
     const { page = 1, limit = 10, jobId, studentId, status } = req.query;
-    const offset = (page - 1) * limit;
+    const limitNum = parseInt(limit);
+    const pageNum = parseInt(page);
 
-    let query = `
-      SELECT a.applicationid, a.jobid, a.studentid, a.qualifications, a.cvpath, a.status,
-             a.aiscore, a.submitteddate, a.updatedat,
-             j.title as jobtitle, j.department,
-             u.firstname as studentfirstname, u.lastname as studentlastname,
-             s.studentnumber
-      FROM applications a
-      JOIN jobpostings j ON a.jobid = j.jobid
-      JOIN users u ON a.studentid = u.userid
-      LEFT JOIN students s ON a.studentid = s.studentid
-      WHERE 1=1
-    `;
-    const params = [];
-    let paramIndex = 1;
+    let query = db.collection('applications');
 
     // Permission checks
     if (req.user.role === 'student') {
       // Students can only see their own applications
-      query += ` AND a.studentid = $${paramIndex}`;
-      params.push(req.user.userId);
-      paramIndex++;
+      query = query.where('studentId', '==', req.user.userId);
     } else if (req.user.role === 'hiring_manager') {
       // Hiring managers can see applications for jobs they created
-      query += ` AND j.adminid = $${paramIndex}`;
-      params.push(req.user.userId);
-      paramIndex++;
+      // This requires a more complex query - we'll filter after getting results
     }
     // Admins can see all applications
 
     if (jobId) {
-      query += ` AND a.jobid = $${paramIndex}`;
-      params.push(jobId);
-      paramIndex++;
+      query = query.where('jobId', '==', jobId);
     }
 
     if (studentId && req.user.role === 'admin') {
-      query += ` AND a.studentid = $${paramIndex}`;
-      params.push(studentId);
-      paramIndex++;
+      query = query.where('studentId', '==', studentId);
     }
 
     if (status) {
-      query += ` AND a.status = $${paramIndex}`;
-      params.push(status);
-      paramIndex++;
+      query = query.where('status', '==', status);
     }
 
-    query += ` ORDER BY a.submitteddate DESC LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`;
-    params.push(limit, offset);
+    // Get total count (approximate for Firestore)
+    const countQuery = query;
+    const countSnapshot = await countQuery.get();
+    const totalApplications = countSnapshot.size;
+    const totalPages = Math.ceil(totalApplications / limitNum);
 
-    const result = await pool.query(query, params);
+    // Apply pagination and ordering
+    query = query.orderBy('submittedDate', 'desc');
 
-    // Get total count
-    let countQuery = 'SELECT COUNT(*) FROM applications a JOIN jobpostings j ON a.jobid = j.jobid WHERE 1=1';
-    const countParams = [];
-    let countParamIndex = 1;
-
-    if (req.user.role === 'student') {
-      countQuery += ` AND a.studentid = $${countParamIndex}`;
-      countParams.push(req.user.userId);
-      countParamIndex++;
-    } else if (req.user.role === 'hiring_manager') {
-      countQuery += ` AND j.adminid = $${countParamIndex}`;
-      countParams.push(req.user.userId);
-      countParamIndex++;
-    }
-
-    if (jobId) {
-      countQuery += ` AND a.jobid = $${countParamIndex}`;
-      countParams.push(jobId);
-      countParamIndex++;
-    }
-
-    if (studentId && req.user.role === 'admin') {
-      countQuery += ` AND a.studentid = $${countParamIndex}`;
-      countParams.push(studentId);
-      countParamIndex++;
-    }
-
-    if (status) {
-      countQuery += ` AND a.status = $${countParamIndex}`;
-      countParams.push(status);
-    }
-
-    const countResult = await pool.query(countQuery, countParams);
-    const totalApplications = parseInt(countResult.rows[0].count);
-    const totalPages = Math.ceil(totalApplications / limit);
-
-    const applications = result.rows.map(app => ({
-      applicationId: app.applicationid,
-      jobId: app.jobid,
-      studentId: app.studentid,
-      qualifications: JSON.parse(app.qualifications),
-      cvPath: app.cvpath,
-      status: app.status,
-      aiScore: app.aiscore,
-      submittedDate: app.submitteddate,
-      updatedAt: app.updatedat,
-      job: {
-        title: app.jobtitle,
-        department: app.department
-      },
-      student: {
-        firstName: app.studentfirstname,
-        lastName: app.studentlastname,
-        studentNumber: app.studentnumber
+    if (pageNum > 1) {
+      const startAtDoc = await query.limit((pageNum - 1) * limitNum).get();
+      if (!startAtDoc.empty) {
+        const lastDoc = startAtDoc.docs[startAtDoc.docs.length - 1];
+        query = query.startAfter(lastDoc);
       }
-    }));
+    }
+
+    query = query.limit(limitNum);
+
+    const snapshot = await query.get();
+
+    // Get job and user data for each application
+    const applications = [];
+    for (const doc of snapshot.docs) {
+      const appData = doc.data();
+
+      // Get job data
+      const jobDoc = await db.collection('jobs').doc(appData.jobId).get();
+      const jobData = jobDoc.exists ? jobDoc.data() : null;
+
+      // Get student data
+      const studentDoc = await db.collection('users').doc(appData.studentId).get();
+      const studentData = studentDoc.exists ? studentDoc.data() : null;
+
+      // Permission check for hiring managers
+      if (req.user.role === 'hiring_manager' && jobData && jobData.createdBy !== req.user.userId) {
+        continue; // Skip applications for jobs not created by this hiring manager
+      }
+
+      applications.push({
+        applicationId: doc.id,
+        jobId: appData.jobId,
+        studentId: appData.studentId,
+        qualifications: appData.qualifications,
+        cvPath: appData.cvPath,
+        status: appData.status,
+        aiScore: appData.aiScore,
+        submittedDate: appData.submittedDate ? appData.submittedDate.toDate() : null,
+        updatedAt: appData.updatedAt ? appData.updatedAt.toDate() : null,
+        job: jobData ? {
+          title: jobData.title,
+          department: jobData.department
+        } : null,
+        student: studentData ? {
+          firstName: studentData.firstName,
+          lastName: studentData.lastName,
+          studentNumber: studentData.studentNumber
+        } : null
+      });
+    }
 
     res.json({
       success: true,
@@ -296,11 +258,11 @@ router.get('/', authenticateToken, async (req, res) => {
       data: {
         applications,
         pagination: {
-          currentPage: parseInt(page),
+          currentPage: pageNum,
           totalPages,
           totalApplications,
-          hasNextPage: page < totalPages,
-          hasPrevPage: page > 1
+          hasNextPage: pageNum < totalPages,
+          hasPrevPage: pageNum > 1
         }
       },
       message: 'Applications retrieved successfully'
@@ -322,21 +284,9 @@ router.get('/:applicationId', authenticateToken, async (req, res) => {
   try {
     const { applicationId } = req.params;
 
-    const result = await pool.query(
-      `SELECT a.applicationid, a.jobid, a.studentid, a.qualifications, a.cvpath, a.status,
-              a.aiscore, a.submitteddate, a.updatedat, a.notes,
-              j.title as jobtitle, j.description as jobdescription, j.requirements as jobrequirements, j.department,
-              u.firstname as studentfirstname, u.lastname as studentlastname, u.email as studentemail,
-              s.studentnumber, s.department as studentdepartment, s.tutstatus
-       FROM applications a
-       JOIN jobpostings j ON a.jobid = j.jobid
-       JOIN users u ON a.studentid = u.userid
-       LEFT JOIN students s ON a.studentid = s.studentid
-       WHERE a.applicationid = $1`,
-      [applicationId]
-    );
+    const appDoc = await db.collection('applications').doc(applicationId).get();
 
-    if (result.rows.length === 0) {
+    if (!appDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -345,10 +295,10 @@ router.get('/:applicationId', authenticateToken, async (req, res) => {
       });
     }
 
-    const app = result.rows[0];
+    const appData = appDoc.data();
 
     // Permission checks
-    if (req.user.role === 'student' && req.user.userId !== app.studentid) {
+    if (req.user.role === 'student' && req.user.userId !== appData.studentId) {
       return res.status(403).json({
         success: false,
         statusCode: 403,
@@ -359,11 +309,8 @@ router.get('/:applicationId', authenticateToken, async (req, res) => {
 
     if (req.user.role === 'hiring_manager') {
       // Check if hiring manager created the job
-      const jobCheck = await pool.query(
-        'SELECT adminid FROM jobpostings WHERE jobid = $1',
-        [app.jobid]
-      );
-      if (jobCheck.rows[0].adminid !== req.user.userId) {
+      const jobDoc = await db.collection('jobs').doc(appData.jobId).get();
+      if (jobDoc.exists && jobDoc.data().createdBy !== req.user.userId) {
         return res.status(403).json({
           success: false,
           statusCode: 403,
@@ -374,35 +321,42 @@ router.get('/:applicationId', authenticateToken, async (req, res) => {
     }
     // Admins can view all applications
 
+    // Get job and student data
+    const jobDoc = await db.collection('jobs').doc(appData.jobId).get();
+    const jobData = jobDoc.exists ? jobDoc.data() : null;
+
+    const studentDoc = await db.collection('users').doc(appData.studentId).get();
+    const studentData = studentDoc.exists ? studentDoc.data() : null;
+
     res.json({
       success: true,
       statusCode: 200,
       data: {
         application: {
-          applicationId: app.applicationid,
-          jobId: app.jobid,
-          studentId: app.studentid,
-          qualifications: JSON.parse(app.qualifications),
-          cvPath: app.cvpath,
-          status: app.status,
-          aiScore: app.aiscore,
-          submittedDate: app.submitteddate,
-          updatedAt: app.updatedat,
-          notes: app.notes,
-          job: {
-            title: app.jobtitle,
-            description: app.jobdescription,
-            requirements: JSON.parse(app.jobrequirements),
-            department: app.department
-          },
-          student: {
-            firstName: app.studentfirstname,
-            lastName: app.studentlastname,
-            email: app.studentemail,
-            studentNumber: app.studentnumber,
-            department: app.studentdepartment,
-            tutStatus: app.tutstatus
-          }
+          applicationId: appDoc.id,
+          jobId: appData.jobId,
+          studentId: appData.studentId,
+          qualifications: appData.qualifications,
+          cvPath: appData.cvPath,
+          status: appData.status,
+          aiScore: appData.aiScore,
+          submittedDate: appData.submittedDate ? appData.submittedDate.toDate() : null,
+          updatedAt: appData.updatedAt ? appData.updatedAt.toDate() : null,
+          notes: appData.notes,
+          job: jobData ? {
+            title: jobData.title,
+            description: jobData.description,
+            requirements: jobData.requirements,
+            department: jobData.department
+          } : null,
+          student: studentData ? {
+            firstName: studentData.firstName,
+            lastName: studentData.lastName,
+            email: studentData.email,
+            studentNumber: studentData.studentNumber,
+            department: studentData.department,
+            tutStatus: studentData.tutStatus
+          } : null
         }
       },
       message: 'Application details retrieved successfully'
@@ -455,12 +409,9 @@ router.patch('/:applicationId/status', authenticateToken, async (req, res) => {
     }
 
     // Get application and check job ownership for hiring managers
-    const appResult = await pool.query(
-      'SELECT a.applicationid, j.adminid FROM applications a JOIN jobpostings j ON a.jobid = j.jobid WHERE a.applicationid = $1',
-      [applicationId]
-    );
+    const appDoc = await db.collection('applications').doc(applicationId).get();
 
-    if (appResult.rows.length === 0) {
+    if (!appDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -469,20 +420,25 @@ router.patch('/:applicationId/status', authenticateToken, async (req, res) => {
       });
     }
 
-    if (req.user.role === 'hiring_manager' && appResult.rows[0].adminid !== req.user.userId) {
-      return res.status(403).json({
-        success: false,
-        statusCode: 403,
-        error: 'INSUFFICIENT_PERMISSIONS',
-        message: 'You can only update applications for jobs you created'
-      });
+    const appData = appDoc.data();
+
+    if (req.user.role === 'hiring_manager') {
+      const jobDoc = await db.collection('jobs').doc(appData.jobId).get();
+      if (jobDoc.exists && jobDoc.data().createdBy !== req.user.userId) {
+        return res.status(403).json({
+          success: false,
+          statusCode: 403,
+          error: 'INSUFFICIENT_PERMISSIONS',
+          message: 'You can only update applications for jobs you created'
+        });
+      }
     }
 
     // Update status
-    const result = await pool.query(
-      'UPDATE applications SET status = $1, updatedat = NOW() WHERE applicationid = $2 RETURNING applicationid, status, updatedat',
-      [status, applicationId]
-    );
+    await db.collection('applications').doc(applicationId).update({
+      status,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    });
 
     logger.info(`Application status updated: ${applicationId} to ${status} by ${req.user.email}`);
 
@@ -491,9 +447,9 @@ router.patch('/:applicationId/status', authenticateToken, async (req, res) => {
       statusCode: 200,
       data: {
         application: {
-          applicationId: result.rows[0].applicationid,
-          status: result.rows[0].status,
-          updatedAt: result.rows[0].updatedat
+          applicationId,
+          status,
+          updatedAt: new Date()
         }
       },
       message: 'Application status updated successfully'
@@ -536,12 +492,9 @@ router.post('/:applicationId/notes', authenticateToken, async (req, res) => {
     }
 
     // Get application and check job ownership for hiring managers
-    const appResult = await pool.query(
-      'SELECT a.applicationid, j.adminid FROM applications a JOIN jobpostings j ON a.jobid = j.jobid WHERE a.applicationid = $1',
-      [applicationId]
-    );
+    const appDoc = await db.collection('applications').doc(applicationId).get();
 
-    if (appResult.rows.length === 0) {
+    if (!appDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -550,20 +503,28 @@ router.post('/:applicationId/notes', authenticateToken, async (req, res) => {
       });
     }
 
-    if (req.user.role === 'hiring_manager' && appResult.rows[0].adminid !== req.user.userId) {
-      return res.status(403).json({
-        success: false,
-        statusCode: 403,
-        error: 'INSUFFICIENT_PERMISSIONS',
-        message: 'You can only add notes to applications for jobs you created'
-      });
+    const appData = appDoc.data();
+
+    if (req.user.role === 'hiring_manager') {
+      const jobDoc = await db.collection('jobs').doc(appData.jobId).get();
+      if (jobDoc.exists && jobDoc.data().createdBy !== req.user.userId) {
+        return res.status(403).json({
+          success: false,
+          statusCode: 403,
+          error: 'INSUFFICIENT_PERMISSIONS',
+          message: 'You can only add notes to applications for jobs you created'
+        });
+      }
     }
 
     // Update notes (append to existing notes)
-    const result = await pool.query(
-      'UPDATE applications SET notes = COALESCE(notes || E\'\n\n\', \'\') || $1, updatedat = NOW() WHERE applicationid = $2 RETURNING applicationid, notes, updatedat',
-      [notes.trim(), applicationId]
-    );
+    const existingNotes = appData.notes || '';
+    const updatedNotes = existingNotes + (existingNotes ? '\n\n' : '') + notes.trim();
+
+    await db.collection('applications').doc(applicationId).update({
+      notes: updatedNotes,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    });
 
     logger.info(`Notes added to application: ${applicationId} by ${req.user.email}`);
 
@@ -572,9 +533,9 @@ router.post('/:applicationId/notes', authenticateToken, async (req, res) => {
       statusCode: 200,
       data: {
         application: {
-          applicationId: result.rows[0].applicationid,
-          notes: result.rows[0].notes,
-          updatedAt: result.rows[0].updatedat
+          applicationId,
+          notes: updatedNotes,
+          updatedAt: new Date()
         }
       },
       message: 'Notes added successfully'
@@ -607,12 +568,9 @@ router.delete('/:applicationId', authenticateToken, async (req, res) => {
     }
 
     // Check if application exists
-    const appCheck = await pool.query(
-      'SELECT applicationid FROM applications WHERE applicationid = $1',
-      [applicationId]
-    );
+    const appDoc = await db.collection('applications').doc(applicationId).get();
 
-    if (appCheck.rows.length === 0) {
+    if (!appDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -622,7 +580,7 @@ router.delete('/:applicationId', authenticateToken, async (req, res) => {
     }
 
     // Delete application
-    await pool.query('DELETE FROM applications WHERE applicationid = $1', [applicationId]);
+    await db.collection('applications').doc(applicationId).delete();
 
     logger.info(`Application deleted: ${applicationId} by ${req.user.email}`);
 

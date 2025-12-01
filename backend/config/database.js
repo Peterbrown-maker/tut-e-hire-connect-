@@ -1,28 +1,19 @@
-const { Pool } = require('pg');
+const admin = require('firebase-admin');
 require('dotenv').config();
 
-// Create a pool instance
-const pool = new Pool({
-  host:  'localhost',
-  port:  5432,
-  database: 'tut_ehire',
-  user: 'postgres',
-  password:'your_password',
-  max: 20, // Maximum number of clients in the pool
-  idleTimeoutMillis: 30000, // Close idle clients after 30 seconds
-  connectionTimeoutMillis: 2000, // Return an error after 2 seconds if connection could not be established
-  ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false
-});
+// Initialize Firebase Admin SDK
+let db = null;
+try {
+  const serviceAccount = require('../tutehire-de4d7-firebase-adminsdk-fbsvc-60e1f44c4a.json');
 
-// Handle pool errors
-pool.on('error', (err, client) => {
-  console.error('Unexpected error on idle client', err);
-  process.exit(-1);
-});
+  admin.initializeApp({
+    credential: admin.credential.cert(serviceAccount)
+  });
 
-// Test database connection
-pool.on('connect', (client) => {
-  console.log('New client connected to the database');
-});
+  db = admin.firestore();
+  console.log('Firebase Admin SDK initialized successfully');
+} catch (error) {
+  console.error('Error initializing Firebase Admin SDK:', error);
+}
 
-module.exports = { pool };
+module.exports = { db };

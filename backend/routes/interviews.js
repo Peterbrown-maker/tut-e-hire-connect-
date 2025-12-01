@@ -1,5 +1,6 @@
 const express = require('express');
-const { pool } = require('../config/database');
+const admin = require('firebase-admin');
+const { db } = require('../config/database');
 const { logger } = require('../utils/logger');
 const { authenticateToken } = require('../middleware/auth');
 const { validateInterview } = require('../middleware/validation');
@@ -22,12 +23,9 @@ router.post('/', authenticateToken, validateInterview, async (req, res) => {
     }
 
     // Check if application exists and is eligible for interview
-    const appCheck = await pool.query(
-      'SELECT status FROM applications WHERE applicationid = $1',
-      [applicationId]
-    );
+    const appDoc = await db.collection('applications').doc(applicationId).get();
 
-    if (appCheck.rows.length === 0) {
+    if (!appDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -36,7 +34,9 @@ router.post('/', authenticateToken, validateInterview, async (req, res) => {
       });
     }
 
-    if (appCheck.rows[0].status !== 'shortlisted') {
+    const appData = appDoc.data();
+
+    if (appData.status !== 'shortlisted') {
       return res.status(400).json({
         success: false,
         statusCode: 400,
@@ -45,28 +45,34 @@ router.post('/', authenticateToken, validateInterview, async (req, res) => {
       });
     }
 
-    const result = await pool.query(
-      `INSERT INTO interviews (applicationid, scheduleddate, interviewerid, status, createdat, updatedat)
-       VALUES ($1, $2, $3, 'scheduled', NOW(), NOW())
-       RETURNING interviewid, scheduleddate, status`,
-      [applicationId, scheduledDate, interviewerId]
-    );
+    // Create interview document
+    const interviewRef = db.collection('interviews').doc();
+    const interviewData = {
+      applicationId,
+      scheduledDate: admin.firestore.Timestamp.fromDate(new Date(scheduledDate)),
+      interviewerId,
+      status: 'scheduled',
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    };
+
+    await interviewRef.set(interviewData);
 
     // Update application status
-    await pool.query(
-      "UPDATE applications SET status = 'interview_scheduled', updatedat = NOW() WHERE applicationid = $1",
-      [applicationId]
-    );
+    await db.collection('applications').doc(applicationId).update({
+      status: 'interview_scheduled',
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    });
 
-    logger.info(`Interview scheduled: ${result.rows[0].interviewid} by ${req.user.email}`);
+    logger.info(`Interview scheduled: ${interviewRef.id} by ${req.user.email}`);
 
     res.status(201).json({
       success: true,
       statusCode: 201,
       data: {
-        interviewId: result.rows[0].interviewid,
-        scheduledDate: result.rows[0].scheduleddate,
-        status: result.rows[0].status
+        interviewId: interviewRef.id,
+        scheduledDate: interviewData.scheduledDate.toDate(),
+        status: interviewData.status
       },
       message: 'Interview scheduled successfully'
     });
@@ -88,67 +94,88 @@ router.get('/', authenticateToken, async (req, res) => {
     const { page = 1, limit = 10, status, interviewerId } = req.query;
     const offset = (page - 1) * limit;
 
-    let query = `
-      SELECT i.interviewid, i.scheduleddate, i.status, i.feedback, i.result, i.createdat,
-             a.applicationid, j.title as jobtitle,
-             u.firstname as interviewerfirstname, u.lastname as interviewerlastname,
-             s.firstname as studentfirstname, s.lastname as studentlastname
-      FROM interviews i
-      JOIN applications a ON i.applicationid = a.applicationid
-      JOIN jobpostings j ON a.jobid = j.jobid
-      JOIN users u ON i.interviewerid = u.userid
-      JOIN users s ON a.studentid = s.userid
-    `;
-    const params = [];
-    let paramIndex = 1;
+    // Build Firestore query
+    let interviewsQuery = db.collection('interviews');
 
     // Filter by user role
     if (req.user.role === 'student') {
-      query += ' WHERE a.studentid = $1';
-      params.push(req.user.userId);
-      paramIndex++;
+      // Get applications for this student first
+      const applicationsSnapshot = await db.collection('applications')
+        .where('studentId', '==', req.user.userId)
+        .get();
+
+      const applicationIds = applicationsSnapshot.docs.map(doc => doc.id);
+      if (applicationIds.length === 0) {
+        return res.json({
+          success: true,
+          statusCode: 200,
+          data: { interviews: [] },
+          message: 'Interviews retrieved successfully'
+        });
+      }
+      interviewsQuery = interviewsQuery.where('applicationId', 'in', applicationIds);
     } else if (interviewerId && req.user.role === 'admin') {
-      query += ' WHERE i.interviewerid = $1';
-      params.push(interviewerId);
-      paramIndex++;
+      interviewsQuery = interviewsQuery.where('interviewerId', '==', interviewerId);
     } else if (req.user.role === 'hiring_manager') {
       // Hiring managers can see interviews they're involved in
-      query += ' WHERE i.interviewerid = $1';
-      params.push(req.user.userId);
-      paramIndex++;
+      interviewsQuery = interviewsQuery.where('interviewerId', '==', req.user.userId);
     }
 
+    // Apply status filter if provided
     if (status) {
-      query += ` AND i.status = $${paramIndex}`;
-      params.push(status);
-      paramIndex++;
+      interviewsQuery = interviewsQuery.where('status', '==', status);
     }
 
-    query += ` ORDER BY i.scheduleddate DESC LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`;
-    params.push(limit, offset);
+    // Order by scheduled date descending and limit results
+    interviewsQuery = interviewsQuery
+      .orderBy('scheduledDate', 'desc')
+      .limit(limit);
 
-    const result = await pool.query(query, params);
+    // For pagination, we need to handle offset differently in Firestore
+    // This is a simplified version; in production, you'd use cursor-based pagination
+    const interviewsSnapshot = await interviewsQuery.get();
 
-    const interviews = result.rows.map(interview => ({
-      interviewId: interview.interviewid,
-      scheduledDate: interview.scheduleddate,
-      status: interview.status,
-      feedback: interview.feedback,
-      result: interview.result,
-      createdAt: interview.createdat,
-      application: {
-        applicationId: interview.applicationid,
-        jobTitle: interview.jobtitle
-      },
-      interviewer: {
-        firstName: interview.interviewerfirstname,
-        lastName: interview.interviewerlastname
-      },
-      student: {
-        firstName: interview.studentfirstname,
-        lastName: interview.studentlastname
-      }
-    }));
+    const interviews = [];
+    for (const interviewDoc of interviewsSnapshot.docs) {
+      const interviewData = interviewDoc.data();
+
+      // Get application data
+      const applicationDoc = await db.collection('applications').doc(interviewData.applicationId).get();
+      const applicationData = applicationDoc.exists ? applicationDoc.data() : null;
+
+      // Get job data
+      const jobDoc = await db.collection('jobs').doc(applicationData?.jobId).get();
+      const jobData = jobDoc.exists ? jobDoc.data() : null;
+
+      // Get interviewer data
+      const interviewerDoc = await db.collection('users').doc(interviewData.interviewerId).get();
+      const interviewerData = interviewerDoc.exists ? interviewerDoc.data() : null;
+
+      // Get student data
+      const studentDoc = await db.collection('users').doc(applicationData?.studentId).get();
+      const studentData = studentDoc.exists ? studentDoc.data() : null;
+
+      interviews.push({
+        interviewId: interviewDoc.id,
+        scheduledDate: interviewData.scheduledDate ? interviewData.scheduledDate.toDate() : null,
+        status: interviewData.status,
+        feedback: interviewData.feedback,
+        result: interviewData.result,
+        createdAt: interviewData.createdAt ? interviewData.createdAt.toDate() : null,
+        application: {
+          applicationId: interviewData.applicationId,
+          jobTitle: jobData?.title || ''
+        },
+        interviewer: {
+          firstName: interviewerData?.firstName || '',
+          lastName: interviewerData?.lastName || ''
+        },
+        student: {
+          firstName: studentData?.firstName || '',
+          lastName: studentData?.lastName || ''
+        }
+      });
+    }
 
     res.json({
       success: true,
@@ -173,21 +200,9 @@ router.get('/:interviewId', authenticateToken, async (req, res) => {
   try {
     const { interviewId } = req.params;
 
-    const result = await pool.query(
-      `SELECT i.interviewid, i.scheduleddate, i.status, i.feedback, i.result, i.createdat, i.updatedat,
-              a.applicationid, j.title as jobtitle,
-              u.firstname as interviewerfirstname, u.lastname as interviewerlastname,
-              s.firstname as studentfirstname, s.lastname as studentlastname, s.email as studentemail
-       FROM interviews i
-       JOIN applications a ON i.applicationid = a.applicationid
-       JOIN jobpostings j ON a.jobid = j.jobid
-       JOIN users u ON i.interviewerid = u.userid
-       JOIN users s ON a.studentid = s.userid
-       WHERE i.interviewid = $1`,
-      [interviewId]
-    );
+    const interviewDoc = await db.collection('interviews').doc(interviewId).get();
 
-    if (result.rows.length === 0) {
+    if (!interviewDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -196,10 +211,26 @@ router.get('/:interviewId', authenticateToken, async (req, res) => {
       });
     }
 
-    const interview = result.rows[0];
+    const interviewData = interviewDoc.data();
+
+    // Get application data
+    const applicationDoc = await db.collection('applications').doc(interviewData.applicationId).get();
+    const applicationData = applicationDoc.exists ? applicationDoc.data() : null;
+
+    // Get job data
+    const jobDoc = await db.collection('jobs').doc(applicationData?.jobId).get();
+    const jobData = jobDoc.exists ? jobDoc.data() : null;
+
+    // Get interviewer data
+    const interviewerDoc = await db.collection('users').doc(interviewData.interviewerId).get();
+    const interviewerData = interviewerDoc.exists ? interviewerDoc.data() : null;
+
+    // Get student data
+    const studentDoc = await db.collection('users').doc(applicationData?.studentId).get();
+    const studentData = studentDoc.exists ? studentDoc.data() : null;
 
     // Check permissions
-    if (req.user.role === 'student' && req.user.userId !== interview.studentid) {
+    if (req.user.role === 'student' && req.user.userId !== applicationData?.studentId) {
       return res.status(403).json({
         success: false,
         statusCode: 403,
@@ -208,7 +239,7 @@ router.get('/:interviewId', authenticateToken, async (req, res) => {
       });
     }
 
-    if (req.user.role === 'hiring_manager' && req.user.userId !== interview.interviewerid) {
+    if (req.user.role === 'hiring_manager' && req.user.userId !== interviewData.interviewerId) {
       return res.status(403).json({
         success: false,
         statusCode: 403,
@@ -221,25 +252,25 @@ router.get('/:interviewId', authenticateToken, async (req, res) => {
       success: true,
       statusCode: 200,
       data: {
-        interviewId: interview.interviewid,
-        scheduledDate: interview.scheduleddate,
-        status: interview.status,
-        feedback: interview.feedback,
-        result: interview.result,
-        createdAt: interview.createdat,
-        updatedAt: interview.updatedat,
+        interviewId: interviewDoc.id,
+        scheduledDate: interviewData.scheduledDate ? interviewData.scheduledDate.toDate() : null,
+        status: interviewData.status,
+        feedback: interviewData.feedback,
+        result: interviewData.result,
+        createdAt: interviewData.createdAt ? interviewData.createdAt.toDate() : null,
+        updatedAt: interviewData.updatedAt ? interviewData.updatedAt.toDate() : null,
         application: {
-          applicationId: interview.applicationid,
-          jobTitle: interview.jobtitle
+          applicationId: interviewData.applicationId,
+          jobTitle: jobData?.title || ''
         },
         interviewer: {
-          firstName: interview.interviewerfirstname,
-          lastName: interview.interviewerlastname
+          firstName: interviewerData?.firstName || '',
+          lastName: interviewerData?.lastName || ''
         },
         student: {
-          firstName: interview.studentfirstname,
-          lastName: interview.studentlastname,
-          email: interview.studentemail
+          firstName: studentData?.firstName || '',
+          lastName: studentData?.lastName || '',
+          email: studentData?.email || ''
         }
       },
       message: 'Interview retrieved successfully'
@@ -262,13 +293,10 @@ router.patch('/:interviewId', authenticateToken, async (req, res) => {
     const { interviewId } = req.params;
     const updates = req.body;
 
-    // Check permissions
-    const interviewCheck = await pool.query(
-      'SELECT interviewerid FROM interviews WHERE interviewid = $1',
-      [interviewId]
-    );
+    // Check if interview exists
+    const interviewDoc = await db.collection('interviews').doc(interviewId).get();
 
-    if (interviewCheck.rows.length === 0) {
+    if (!interviewDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -277,7 +305,10 @@ router.patch('/:interviewId', authenticateToken, async (req, res) => {
       });
     }
 
-    if (req.user.role !== 'admin' && req.user.userId !== interviewCheck.rows[0].interviewerid) {
+    const interviewData = interviewDoc.data();
+
+    // Check permissions
+    if (req.user.role !== 'admin' && req.user.userId !== interviewData.interviewerId) {
       return res.status(403).json({
         success: false,
         statusCode: 403,
@@ -286,20 +317,20 @@ router.patch('/:interviewId', authenticateToken, async (req, res) => {
       });
     }
 
-    // Build update query
-    const fields = [];
-    const values = [];
-    let paramIndex = 1;
+    // Build update object
+    const updateData = {};
 
     Object.keys(updates).forEach(key => {
       if (['scheduledDate', 'status', 'feedback', 'result'].includes(key)) {
-        fields.push(`${key} = $${paramIndex}`);
-        values.push(updates[key]);
-        paramIndex++;
+        if (key === 'scheduledDate') {
+          updateData[key] = admin.firestore.Timestamp.fromDate(new Date(updates[key]));
+        } else {
+          updateData[key] = updates[key];
+        }
       }
     });
 
-    if (fields.length === 0) {
+    if (Object.keys(updateData).length === 0) {
       return res.status(400).json({
         success: false,
         statusCode: 400,
@@ -308,12 +339,9 @@ router.patch('/:interviewId', authenticateToken, async (req, res) => {
       });
     }
 
-    fields.push(`updatedat = NOW()`);
-    values.push(interviewId);
+    updateData.updatedAt = admin.firestore.FieldValue.serverTimestamp();
 
-    const query = `UPDATE interviews SET ${fields.join(', ')} WHERE interviewid = $${paramIndex} RETURNING *`;
-
-    const result = await pool.query(query, values);
+    await db.collection('interviews').doc(interviewId).update(updateData);
 
     logger.info(`Interview updated: ${interviewId} by ${req.user.email}`);
 
@@ -321,12 +349,12 @@ router.patch('/:interviewId', authenticateToken, async (req, res) => {
       success: true,
       statusCode: 200,
       data: {
-        interviewId: result.rows[0].interviewid,
-        scheduledDate: result.rows[0].scheduleddate,
-        status: result.rows[0].status,
-        feedback: result.rows[0].feedback,
-        result: result.rows[0].result,
-        updatedAt: result.rows[0].updatedat
+        interviewId,
+        scheduledDate: updateData.scheduledDate ? updateData.scheduledDate.toDate() : interviewData.scheduledDate?.toDate(),
+        status: updateData.status || interviewData.status,
+        feedback: updateData.feedback !== undefined ? updateData.feedback : interviewData.feedback,
+        result: updateData.result !== undefined ? updateData.result : interviewData.result,
+        updatedAt: new Date()
       },
       message: 'Interview updated successfully'
     });
@@ -347,13 +375,10 @@ router.delete('/:interviewId', authenticateToken, async (req, res) => {
   try {
     const { interviewId } = req.params;
 
-    // Check permissions
-    const interviewCheck = await pool.query(
-      'SELECT interviewerid FROM interviews WHERE interviewid = $1',
-      [interviewId]
-    );
+    // Check if interview exists
+    const interviewDoc = await db.collection('interviews').doc(interviewId).get();
 
-    if (interviewCheck.rows.length === 0) {
+    if (!interviewDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -362,7 +387,10 @@ router.delete('/:interviewId', authenticateToken, async (req, res) => {
       });
     }
 
-    if (req.user.role !== 'admin' && req.user.userId !== interviewCheck.rows[0].interviewerid) {
+    const interviewData = interviewDoc.data();
+
+    // Check permissions
+    if (req.user.role !== 'admin' && req.user.userId !== interviewData.interviewerId) {
       return res.status(403).json({
         success: false,
         statusCode: 403,
@@ -371,7 +399,7 @@ router.delete('/:interviewId', authenticateToken, async (req, res) => {
       });
     }
 
-    await pool.query('DELETE FROM interviews WHERE interviewid = $1', [interviewId]);
+    await db.collection('interviews').doc(interviewId).delete();
 
     logger.info(`Interview deleted: ${interviewId} by ${req.user.email}`);
 
@@ -397,18 +425,10 @@ router.post('/:interviewId/send-invitation', authenticateToken, async (req, res)
   try {
     const { interviewId } = req.params;
 
-    // Check permissions
-    const interviewCheck = await pool.query(
-      `SELECT i.interviewerid, s.email, s.firstname, s.lastname, j.title
-       FROM interviews i
-       JOIN applications a ON i.applicationid = a.applicationid
-       JOIN users s ON a.studentid = s.userid
-       JOIN jobpostings j ON a.jobid = j.jobid
-       WHERE i.interviewid = $1`,
-      [interviewId]
-    );
+    // Check if interview exists
+    const interviewDoc = await db.collection('interviews').doc(interviewId).get();
 
-    if (interviewCheck.rows.length === 0) {
+    if (!interviewDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -417,7 +437,10 @@ router.post('/:interviewId/send-invitation', authenticateToken, async (req, res)
       });
     }
 
-    if (req.user.role !== 'admin' && req.user.userId !== interviewCheck.rows[0].interviewerid) {
+    const interviewData = interviewDoc.data();
+
+    // Check permissions
+    if (req.user.role !== 'admin' && req.user.userId !== interviewData.interviewerId) {
       return res.status(403).json({
         success: false,
         statusCode: 403,
@@ -426,11 +449,21 @@ router.post('/:interviewId/send-invitation', authenticateToken, async (req, res)
       });
     }
 
-    const interview = interviewCheck.rows[0];
+    // Get application data
+    const applicationDoc = await db.collection('applications').doc(interviewData.applicationId).get();
+    const applicationData = applicationDoc.exists ? applicationDoc.data() : null;
+
+    // Get student data
+    const studentDoc = await db.collection('users').doc(applicationData?.studentId).get();
+    const studentData = studentDoc.exists ? studentDoc.data() : null;
+
+    // Get job data
+    const jobDoc = await db.collection('jobs').doc(applicationData?.jobId).get();
+    const jobData = jobDoc.exists ? jobDoc.data() : null;
 
     // Here you would integrate with an email service like SendGrid, Mailgun, etc.
     // For now, we'll just log the invitation
-    logger.info(`Interview invitation sent to ${interview.email} for interview ${interviewId}`);
+    logger.info(`Interview invitation sent to ${studentData?.email} for interview ${interviewId}`);
 
     res.json({
       success: true,
@@ -454,12 +487,10 @@ router.get('/:interviewId/feedback', authenticateToken, async (req, res) => {
   try {
     const { interviewId } = req.params;
 
-    const result = await pool.query(
-      'SELECT feedback, result FROM interviews WHERE interviewid = $1',
-      [interviewId]
-    );
+    // Get interview document
+    const interviewDoc = await db.collection('interviews').doc(interviewId).get();
 
-    if (result.rows.length === 0) {
+    if (!interviewDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -468,19 +499,15 @@ router.get('/:interviewId/feedback', authenticateToken, async (req, res) => {
       });
     }
 
-    const interview = result.rows[0];
+    const interviewData = interviewDoc.data();
+
+    // Get application data to find student ID
+    const applicationDoc = await db.collection('applications').doc(interviewData.applicationId).get();
+    const applicationData = applicationDoc.exists ? applicationDoc.data() : null;
 
     // Check permissions - only interviewer, student, or admin can view feedback
-    const interviewCheck = await pool.query(
-      `SELECT i.interviewerid, a.studentid
-       FROM interviews i
-       JOIN applications a ON i.applicationid = a.applicationid
-       WHERE i.interviewid = $1`,
-      [interviewId]
-    );
-
-    const isInterviewer = req.user.userId === interviewCheck.rows[0].interviewerid;
-    const isStudent = req.user.userId === interviewCheck.rows[0].studentid;
+    const isInterviewer = req.user.userId === interviewData.interviewerId;
+    const isStudent = req.user.userId === applicationData?.studentId;
     const isAdmin = req.user.role === 'admin';
 
     if (!isInterviewer && !isStudent && !isAdmin) {
@@ -496,8 +523,8 @@ router.get('/:interviewId/feedback', authenticateToken, async (req, res) => {
       success: true,
       statusCode: 200,
       data: {
-        feedback: interview.feedback,
-        result: interview.result
+        feedback: interviewData.feedback,
+        result: interviewData.result
       },
       message: 'Interview feedback retrieved successfully'
     });

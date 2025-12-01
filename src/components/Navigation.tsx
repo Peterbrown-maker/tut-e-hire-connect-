@@ -4,7 +4,7 @@ import { GraduationCap, Menu, X, User, Briefcase, Bell } from "lucide-react";
 import { useState } from "react";
 
 interface NavigationProps {
-  userRole?: "student" | "admin" | "manager" | null;
+  userRole?: "student" | "admin" | "hiring_manager" | null;
 }
 
 export const Navigation = ({ userRole }: NavigationProps) => {
@@ -51,14 +51,24 @@ export const Navigation = ({ userRole }: NavigationProps) => {
                     </Link>
                   </>
                 )}
-                {(userRole === "admin" || userRole === "manager") && (
+                {(userRole === "admin" || userRole === "hiring_manager") && (
                   <>
+                    <Link to="/jobs/create" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
+                      Create Job
+                    </Link>
                     <Link to="/admin/jobs" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
                       Manage Jobs
                     </Link>
-                    <Link to="/admin/applications" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
-                      Applications
-                    </Link>
+                    {userRole === "hiring_manager" && (
+                      <>
+                        <Link to="/manager/applications" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
+                          Applications
+                        </Link>
+                        <Link to="/manager/interviews" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
+                          Interviews
+                        </Link>
+                      </>
+                    )}
                   </>
                 )}
                 <button className="relative p-2 text-muted-foreground hover:text-foreground transition-colors">
@@ -101,7 +111,11 @@ export const Navigation = ({ userRole }: NavigationProps) => {
               </div>
             ) : (
               <div className="flex flex-col gap-4">
-                <Link to={userRole === "student" ? "/student/dashboard" : "/admin/dashboard"} className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
+                <Link to={
+                  userRole === "student" ? "/student/dashboard" :
+                  userRole === "admin" ? "/admin/dashboard" :
+                  "/hiring-manager/dashboard"
+                } className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
                   Dashboard
                 </Link>
                 {userRole === "student" && (
@@ -114,14 +128,27 @@ export const Navigation = ({ userRole }: NavigationProps) => {
                     </Link>
                   </>
                 )}
-                {(userRole === "admin" || userRole === "manager") && (
+                {(userRole === "admin" || userRole === "hiring_manager") && (
                   <>
+                    <Link to="/jobs/create" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
+                      Create Job
+                    </Link>
                     <Link to="/admin/jobs" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
                       Manage Jobs
                     </Link>
-                    <Link to="/admin/applications" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
+                    <Link to="/manager/applications" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
                       Applications
                     </Link>
+                    {userRole === "hiring_manager" && (
+                      <>
+                        <Link to="/manager/interviews" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
+                          Interviews
+                        </Link>
+                        <Link to="/manager/applications" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
+                          My Applications
+                        </Link>
+                      </>
+                    )}
                   </>
                 )}
                 <Link to="/profile" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">

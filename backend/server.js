@@ -4,7 +4,7 @@ const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
-const { pool } = require('./config/database');
+const { db } = require('./config/database');
 const { logger } = require('./utils/logger');
 const { errorHandler } = require('./middleware/errorHandler');
 const { notFound } = require('./middleware/notFound');
@@ -25,7 +25,7 @@ const PORT = process.env.PORT || 3000;
 // Security middleware
 app.use(helmet());
 app.use(cors({
-  origin: process.env.NODE_ENV === 'production' ? process.env.FRONTEND_URL : 'http://localhost:5173',
+  origin: process.env.NODE_ENV === 'production' ? process.env.FRONTEND_URL : ['http://localhost:8080', 'http://localhost:8081'],
   credentials: true
 }));
 
@@ -76,15 +76,12 @@ app.use(notFound);
 app.use(errorHandler);
 
 // Database connection test
-pool.connect((err, client, release) => {
-  if (err) {
-    logger.error('Error connecting to PostgreSQL database', err);
-    process.exit(1);
-  } else {
-    logger.info('Connected to PostgreSQL database');
-    release();
-  }
-});
+if (!db) {
+  logger.error('Error connecting to Firestore database');
+  process.exit(1);
+} else {
+  logger.info('Connected to Firestore database');
+}
 
 // Start server
 app.listen(PORT, () => {
@@ -98,18 +95,12 @@ app.listen(PORT, () => {
 // Graceful shutdown
 process.on('SIGTERM', () => {
   logger.info('SIGTERM received, shutting down gracefully');
-  pool.end(() => {
-    logger.info('Database pool closed');
-    process.exit(0);
-  });
+  process.exit(0);
 });
 
 process.on('SIGINT', () => {
   logger.info('SIGINT received, shutting down gracefully');
-  pool.end(() => {
-    logger.info('Database pool closed');
-    process.exit(0);
-  });
+  process.exit(0);
 });
 
 module.exports = app;

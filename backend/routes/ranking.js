@@ -1,6 +1,7 @@
 const express = require('express');
 const axios = require('axios');
-const { pool } = require('../config/database');
+const admin = require('firebase-admin');
+const { db } = require('../config/database');
 const { logger } = require('../utils/logger');
 const { authenticateToken } = require('../middleware/auth');
 
@@ -21,13 +22,10 @@ router.post('/:jobId', authenticateToken, async (req, res) => {
       });
     }
 
-    // Get job and applications data
-    const jobResult = await pool.query(
-      'SELECT jobid, title FROM jobpostings WHERE jobid = $1',
-      [jobId]
-    );
+    // Get job data
+    const jobDoc = await db.collection('jobs').doc(jobId).get();
 
-    if (jobResult.rows.length === 0) {
+    if (!jobDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -36,16 +34,13 @@ router.post('/:jobId', authenticateToken, async (req, res) => {
       });
     }
 
-    const applicationsResult = await pool.query(
-      `SELECT a.applicationid, a.studentid, a.qualifications,
-              ar.grade, ar.credits, ar.academicaverage
-       FROM applications a
-       LEFT JOIN academicrecords ar ON a.studentid = ar.studentid
-       WHERE a.jobid = $1 AND a.status = 'pending'`,
-      [jobId]
-    );
+    // Get pending applications for this job
+    const applicationsSnapshot = await db.collection('applications')
+      .where('jobId', '==', jobId)
+      .where('status', '==', 'pending')
+      .get();
 
-    if (applicationsResult.rows.length === 0) {
+    if (applicationsSnapshot.empty) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -55,17 +50,35 @@ router.post('/:jobId', authenticateToken, async (req, res) => {
     }
 
     // Prepare data for ML model
+    const applications = [];
+    for (const appDoc of applicationsSnapshot.docs) {
+      const appData = appDoc.data();
+
+      // Get academic records for this student
+      const academicSnapshot = await db.collection('academicRecords')
+        .where('studentId', '==', appData.studentId)
+        .get();
+
+      const academicData = academicSnapshot.docs.map(doc => doc.data());
+
+      applications.push({
+        applicationId: appDoc.id,
+        qualifications: appData.qualifications || {},
+        academicData: academicData.length > 0 ? {
+          grade: academicData[0].grade,
+          credits: academicData[0].credits,
+          academicAverage: academicData[0].academicAverage
+        } : {
+          grade: null,
+          credits: null,
+          academicAverage: null
+        }
+      });
+    }
+
     const mlData = {
       jobId,
-      applications: applicationsResult.rows.map(app => ({
-        applicationId: app.applicationid,
-        qualifications: JSON.parse(app.qualifications || '{}'),
-        academicData: {
-          grade: app.grade,
-          credits: app.credits,
-          academicAverage: app.academicaverage
-        }
-      }))
+      applications
     };
 
     // Call Python ML API
@@ -77,12 +90,15 @@ router.post('/:jobId', authenticateToken, async (req, res) => {
       const rankings = mlResponse.data.rankings;
 
       // Update applications with AI scores
+      const batch = db.batch();
       for (const ranking of rankings) {
-        await pool.query(
-          'UPDATE applications SET aiscore = $1, updatedat = NOW() WHERE applicationid = $2',
-          [ranking.score, ranking.applicationId]
-        );
+        const appRef = db.collection('applications').doc(ranking.applicationId);
+        batch.update(appRef, {
+          aiScore: ranking.score,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        });
       }
+      await batch.commit();
 
       logger.info(`AI ranking completed for job ${jobId} by ${req.user.email}`);
 
@@ -137,32 +153,40 @@ router.get('/:jobId/results', authenticateToken, async (req, res) => {
       });
     }
 
-    const result = await pool.query(
-      `SELECT a.applicationid, a.aiscore, a.status, a.submitteddate,
-              u.firstname, u.lastname, u.email,
-              s.studentnumber, s.department
-       FROM applications a
-       JOIN users u ON a.studentid = u.userid
-       JOIN students s ON a.studentid = s.studentid
-       WHERE a.jobid = $1 AND a.aiscore IS NOT NULL
-       ORDER BY a.aiscore DESC`,
-      [jobId]
-    );
+    // Get applications with AI scores for this job
+    const applicationsSnapshot = await db.collection('applications')
+      .where('jobId', '==', jobId)
+      .where('aiScore', '>', 0) // Assuming aiScore is a number, this filters out null/undefined
+      .orderBy('aiScore', 'desc')
+      .get();
 
-    const rankings = result.rows.map((row, index) => ({
-      rank: index + 1,
-      applicationId: row.applicationid,
-      aiScore: row.aiscore,
-      status: row.status,
-      submittedDate: row.submitteddate,
-      student: {
-        firstName: row.firstname,
-        lastName: row.lastname,
-        email: row.email,
-        studentNumber: row.studentnumber,
-        department: row.department
-      }
-    }));
+    const rankings = [];
+    for (const [index, appDoc] of applicationsSnapshot.docs.entries()) {
+      const appData = appDoc.data();
+
+      // Get user data
+      const userDoc = await db.collection('users').doc(appData.studentId).get();
+      const userData = userDoc.exists ? userDoc.data() : null;
+
+      // Get student data
+      const studentDoc = await db.collection('students').doc(appData.studentId).get();
+      const studentData = studentDoc.exists ? studentDoc.data() : null;
+
+      rankings.push({
+        rank: index + 1,
+        applicationId: appDoc.id,
+        aiScore: appData.aiScore,
+        status: appData.status,
+        submittedDate: appData.submittedDate ? appData.submittedDate.toDate() : null,
+        student: {
+          firstName: userData?.firstName || '',
+          lastName: userData?.lastName || '',
+          email: userData?.email || '',
+          studentNumber: studentData?.studentNumber || '',
+          department: studentData?.department || ''
+        }
+      });
+    }
 
     res.json({
       success: true,
@@ -188,12 +212,9 @@ router.get('/:applicationId/explainability', authenticateToken, async (req, res)
     const { applicationId } = req.params;
 
     // Check if user has access to this application
-    const appCheck = await pool.query(
-      'SELECT studentid FROM applications WHERE applicationid = $1',
-      [applicationId]
-    );
+    const appDoc = await db.collection('applications').doc(applicationId).get();
 
-    if (appCheck.rows.length === 0) {
+    if (!appDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -202,7 +223,9 @@ router.get('/:applicationId/explainability', authenticateToken, async (req, res)
       });
     }
 
-    if (req.user.role === 'student' && req.user.userId !== appCheck.rows[0].studentid) {
+    const appData = appDoc.data();
+
+    if (req.user.role === 'student' && req.user.userId !== appData.studentId) {
       return res.status(403).json({
         success: false,
         statusCode: 403,

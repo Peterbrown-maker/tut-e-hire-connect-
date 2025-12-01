@@ -1,5 +1,6 @@
 const express = require('express');
-const { pool } = require('../config/database');
+const admin = require('firebase-admin');
+const { db } = require('../config/database');
 const { logger } = require('../utils/logger');
 const { authenticateToken } = require('../middleware/auth');
 
@@ -20,23 +21,24 @@ router.get('/:studentId', authenticateToken, async (req, res) => {
       });
     }
 
-    const result = await pool.query(
-      `SELECT recordid, coursecode, grade, credits, semester, academicaverage, createdat
-       FROM academicrecords
-       WHERE studentid = $1
-       ORDER BY semester DESC, coursecode ASC`,
-      [studentId]
-    );
+    const recordsSnapshot = await db.collection('academicRecords')
+      .where('studentId', '==', studentId)
+      .orderBy('semester', 'desc')
+      .orderBy('courseCode', 'asc')
+      .get();
 
-    const records = result.rows.map(record => ({
-      recordId: record.recordid,
-      courseCode: record.coursecode,
-      grade: record.grade,
-      credits: record.credits,
-      semester: record.semester,
-      academicAverage: record.academicaverage,
-      createdAt: record.createdat
-    }));
+    const records = recordsSnapshot.docs.map(doc => {
+      const data = doc.data();
+      return {
+        recordId: doc.id,
+        courseCode: data.courseCode,
+        grade: data.grade,
+        credits: data.credits,
+        semester: data.semester,
+        academicAverage: data.academicAverage,
+        createdAt: data.createdAt ? data.createdAt.toDate() : null
+      };
+    });
 
     res.json({
       success: true,
@@ -71,13 +73,11 @@ router.get('/verify/:studentId', authenticateToken, async (req, res) => {
       });
     }
 
-    // Get student info and academic records
-    const studentResult = await pool.query(
-      'SELECT firstname, lastname, studentnumber, department FROM users u JOIN students s ON u.userid = s.studentid WHERE u.userid = $1',
-      [studentId]
-    );
+    // Get student info
+    const userDoc = await db.collection('users').doc(studentId).get();
+    const studentDoc = await db.collection('students').doc(studentId).get();
 
-    if (studentResult.rows.length === 0) {
+    if (!userDoc.exists || !studentDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -86,18 +86,19 @@ router.get('/verify/:studentId', authenticateToken, async (req, res) => {
       });
     }
 
-    const student = studentResult.rows[0];
+    const userData = userDoc.data();
+    const studentData = studentDoc.data();
 
     // Calculate GPA
-    const recordsResult = await pool.query(
-      'SELECT grade, credits FROM academicrecords WHERE studentid = $1',
-      [studentId]
-    );
+    const recordsSnapshot = await db.collection('academicRecords')
+      .where('studentId', '==', studentId)
+      .get();
 
     let totalPoints = 0;
     let totalCredits = 0;
 
-    recordsResult.rows.forEach(record => {
+    recordsSnapshot.docs.forEach(doc => {
+      const record = doc.data();
       const gradePoints = { 'A': 4.0, 'B': 3.0, 'C': 2.0, 'D': 1.0, 'F': 0.0 }[record.grade] || 0;
       totalPoints += gradePoints * record.credits;
       totalCredits += record.credits;
@@ -149,12 +150,11 @@ router.post('/calculate-average', authenticateToken, async (req, res) => {
       });
     }
 
-    const recordsResult = await pool.query(
-      'SELECT grade, credits FROM academicrecords WHERE studentid = $1',
-      [studentId]
-    );
+    const recordsSnapshot = await db.collection('academicRecords')
+      .where('studentId', '==', studentId)
+      .get();
 
-    if (recordsResult.rows.length === 0) {
+    if (recordsSnapshot.empty) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -166,7 +166,8 @@ router.post('/calculate-average', authenticateToken, async (req, res) => {
     let totalPoints = 0;
     let totalCredits = 0;
 
-    recordsResult.rows.forEach(record => {
+    recordsSnapshot.docs.forEach(doc => {
+      const record = doc.data();
       const gradePoints = { 'A': 4.0, 'B': 3.0, 'C': 2.0, 'D': 1.0, 'F': 0.0 }[record.grade] || 0;
       totalPoints += gradePoints * record.credits;
       totalCredits += record.credits;
@@ -174,11 +175,15 @@ router.post('/calculate-average', authenticateToken, async (req, res) => {
 
     const average = totalCredits > 0 ? (totalPoints / totalCredits).toFixed(2) : 0;
 
-    // Update academic average in database
-    await pool.query(
-      'UPDATE academicrecords SET academicaverage = $1 WHERE studentid = $2',
-      [parseFloat(average), studentId]
-    );
+    // Update academic average in all records for this student
+    const batch = db.batch();
+    recordsSnapshot.docs.forEach(doc => {
+      batch.update(doc.ref, {
+        academicAverage: parseFloat(average),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      });
+    });
+    await batch.commit();
 
     res.json({
       success: true,

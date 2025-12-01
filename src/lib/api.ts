@@ -15,7 +15,7 @@ class ApiClient {
       timeout: 10000,
     });
 
-    // Request interceptor to add auth token
+    // Request interceptor to add authentication token
     this.client.interceptors.request.use(
       (config) => {
         const token = localStorage.getItem('accessToken');
@@ -24,41 +24,21 @@ class ApiClient {
         }
         return config;
       },
-      (error) => Promise.reject(error)
+      (error) => {
+        return Promise.reject(error);
+      }
     );
 
-    // Response interceptor to handle token refresh
+    // Response interceptor to handle token refresh on 401
     this.client.interceptors.response.use(
       (response) => response,
       async (error) => {
-        const originalRequest = error.config;
-
-        if (error.response?.status === 401 && !originalRequest._retry) {
-          originalRequest._retry = true;
-
-          try {
-            const refreshToken = localStorage.getItem('refreshToken');
-            if (refreshToken) {
-              const response = await axios.post(`${API_BASE_URL}/auth/refresh`, {
-                refreshToken,
-              });
-
-              const { accessToken, refreshToken: newRefreshToken } = response.data.data;
-
-              localStorage.setItem('accessToken', accessToken);
-              localStorage.setItem('refreshToken', newRefreshToken);
-
-              originalRequest.headers.Authorization = `Bearer ${accessToken}`;
-              return this.client(originalRequest);
-            }
-          } catch (refreshError) {
-            // Refresh failed, redirect to login
-            localStorage.removeItem('accessToken');
-            localStorage.removeItem('refreshToken');
-            window.location.href = '/auth';
-          }
+        if (error.response?.status === 401) {
+          // Token might be expired, clear tokens and redirect to login
+          localStorage.removeItem('accessToken');
+          localStorage.removeItem('refreshToken');
+          window.location.href = '/auth';
         }
-
         return Promise.reject(error);
       }
     );
@@ -160,7 +140,7 @@ export interface RegisterData {
   password: string;
   firstName: string;
   lastName: string;
-  role: 'student' | 'hiring_manager';
+  role: 'student' | 'admin' | 'hiring_manager';
   studentNumber?: string;
 }
 

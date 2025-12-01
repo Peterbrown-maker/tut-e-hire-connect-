@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -12,7 +12,7 @@ import { useToast } from "@/hooks/use-toast";
 import { AuthService } from "@/services/authService";
 
 const Auth = () => {
-  const [role, setRole] = useState<string>("student");
+  const [role, setRole] = useState<'student' | 'admin' | 'hiring_manager'>("student");
   const [isLoading, setIsLoading] = useState(false);
   const [loginData, setLoginData] = useState({
     email: '',
@@ -46,6 +46,10 @@ const Auth = () => {
       // Redirect based on user role
       if (response.user.role === 'student') {
         navigate('/student/dashboard');
+      } else if (response.user.role === 'admin') {
+        navigate('/admin/dashboard');
+      } else if (response.user.role === 'hiring_manager') {
+        navigate('/hiring-manager/dashboard');
       } else {
         navigate('/jobs');
       }
@@ -80,7 +84,7 @@ const Auth = () => {
         lastName: registerData.lastName,
         email: registerData.email,
         password: registerData.password,
-        role: role === 'admin' ? 'hiring_manager' : role,
+        role: role,
         ...(role === 'student' && { studentNumber: registerData.studentNumber })
       };
 
@@ -95,6 +99,10 @@ const Auth = () => {
       // Redirect based on user role
       if (response.user.role === 'student') {
         navigate('/student/dashboard');
+      } else if (response.user.role === 'admin') {
+        navigate('/admin/dashboard');
+      } else if (response.user.role === 'hiring_manager') {
+        navigate('/hiring-manager/dashboard');
       } else {
         navigate('/jobs');
       }
@@ -199,7 +207,7 @@ const Auth = () => {
                         <SelectContent>
                           <SelectItem value="student">Student</SelectItem>
                           <SelectItem value="admin">Admin/HR</SelectItem>
-                          <SelectItem value="manager">Hiring Manager</SelectItem>
+                          <SelectItem value="hiring_manager">Hiring Manager</SelectItem>
                         </SelectContent>
                       </Select>
                     </div>

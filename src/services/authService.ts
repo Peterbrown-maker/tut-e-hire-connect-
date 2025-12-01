@@ -59,4 +59,19 @@ export class AuthService {
   static isAuthenticated(): boolean {
     return !!this.getAccessToken();
   }
+
+  static async getCurrentUser(): Promise<User | null> {
+    if (!this.isAuthenticated()) {
+      return null;
+    }
+
+    try {
+      const response = await this.getProfile();
+      return response.user;
+    } catch (error) {
+      // If token is invalid, clear it
+      this.clearTokens();
+      return null;
+    }
+  }
 }

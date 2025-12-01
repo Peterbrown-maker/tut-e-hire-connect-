@@ -1,5 +1,5 @@
 const express = require('express');
-const { pool } = require('../config/database');
+const { db } = require('../config/database');
 const { logger } = require('../utils/logger');
 const { authenticateToken } = require('../middleware/auth');
 
@@ -14,101 +14,80 @@ router.get('/', async (req, res) => {
       department,
       status = 'active',
       search,
-      sortBy = 'createdat',
+      sortBy = 'createdAt',
       sortOrder = 'desc'
     } = req.query;
 
-    const offset = (page - 1) * limit;
-    let query = `
-      SELECT j.jobid, j.title, j.description, j.requirements, j.department,
-             j.deadline, j.status, j.createdat, j.updatedat,
-             u.firstname as adminfirstname, u.lastname as adminlastname,
-             COUNT(a.applicationid) as applicationcount
-      FROM jobpostings j
-      LEFT JOIN users u ON j.adminid = u.userid
-      LEFT JOIN applications a ON j.jobid = a.jobid
-      WHERE 1=1
-    `;
-    const params = [];
-    let paramIndex = 1;
+    let query = db.collection('jobs');
+    let countQuery = db.collection('jobs');
+
+    // Apply filters
+    if (status) {
+      query = query.where('status', '==', status);
+      countQuery = countQuery.where('status', '==', status);
+    }
 
     if (department) {
-      query += ` AND j.department = $${paramIndex}`;
-      params.push(department);
-      paramIndex++;
+      query = query.where('department', '==', department);
+      countQuery = countQuery.where('department', '==', department);
     }
-
-    if (status) {
-      query += ` AND j.status = $${paramIndex}`;
-      params.push(status);
-      paramIndex++;
-    }
-
-    if (search) {
-      query += ` AND (j.title ILIKE $${paramIndex} OR j.description ILIKE $${paramIndex} OR j.requirements ILIKE $${paramIndex})`;
-      params.push(`%${search}%`);
-      paramIndex++;
-    }
-
-    query += ` GROUP BY j.jobid, u.firstname, u.lastname`;
-
-    // Add sorting
-    const validSortFields = ['createdat', 'deadline', 'title'];
-    const validSortOrders = ['asc', 'desc'];
-
-    if (validSortFields.includes(sortBy) && validSortOrders.includes(sortOrder.toLowerCase())) {
-      query += ` ORDER BY j.${sortBy} ${sortOrder.toUpperCase()}`;
-    } else {
-      query += ` ORDER BY j.createdat DESC`;
-    }
-
-    query += ` LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`;
-    params.push(limit, offset);
-
-    const result = await pool.query(query, params);
 
     // Get total count
-    let countQuery = 'SELECT COUNT(*) FROM jobpostings j WHERE 1=1';
-    const countParams = [];
-    let countParamIndex = 1;
-
-    if (department) {
-      countQuery += ` AND j.department = $${countParamIndex}`;
-      countParams.push(department);
-      countParamIndex++;
-    }
-
-    if (status) {
-      countQuery += ` AND j.status = $${countParamIndex}`;
-      countParams.push(status);
-      countParamIndex++;
-    }
-
-    if (search) {
-      countQuery += ` AND (j.title ILIKE $${countParamIndex} OR j.description ILIKE $${countParamIndex} OR j.requirements ILIKE $${countParamIndex})`;
-      countParams.push(`%${search}%`);
-    }
-
-    const countResult = await pool.query(countQuery, countParams);
-    const totalJobs = parseInt(countResult.rows[0].count);
+    const countSnapshot = await countQuery.get();
+    const totalJobs = countSnapshot.size;
     const totalPages = Math.ceil(totalJobs / limit);
+    const offset = (page - 1) * limit;
 
-    const jobs = result.rows.map(job => ({
-      jobId: job.jobid,
-      title: job.title,
-      description: job.description,
-      requirements: JSON.parse(job.requirements || '[]'),
-      department: job.department,
-      deadline: job.deadline,
-      status: job.status,
-      createdAt: job.createdat,
-      updatedAt: job.updatedat,
-      admin: {
-        firstName: job.adminfirstname,
-        lastName: job.adminlastname
-      },
-      applicationCount: parseInt(job.applicationcount)
-    }));
+    // Apply sorting
+    const validSortFields = ['createdAt', 'deadline', 'title'];
+    const validSortOrders = ['asc', 'desc'];
+
+    if (validSortFields.includes(sortBy)) {
+      query = query.orderBy(sortBy, sortOrder.toLowerCase());
+    } else {
+      query = query.orderBy('createdAt', 'desc');
+    }
+
+    // Apply pagination
+    query = query.limit(parseInt(limit)).offset(offset);
+
+    const snapshot = await query.get();
+
+    const jobs = [];
+    for (const doc of snapshot.docs) {
+      const jobData = doc.data();
+
+      // Get admin details
+      let admin = { firstName: '', lastName: '' };
+      if (jobData.adminId) {
+        const adminDoc = await db.collection('users').doc(jobData.adminId).get();
+        if (adminDoc.exists) {
+          const adminData = adminDoc.data();
+          admin = {
+            firstName: adminData.firstName || '',
+            lastName: adminData.lastName || ''
+          };
+        }
+      }
+
+      // Get application count
+      const applicationsSnapshot = await db.collection('applications').where('jobId', '==', doc.id).get();
+      const applicationCount = applicationsSnapshot.size;
+
+      jobs.push({
+        jobId: doc.id,
+        title: jobData.title,
+        description: jobData.description,
+        requirements: jobData.requirements || [],
+        department: jobData.department,
+        deadline: jobData.deadline,
+        status: jobData.status,
+        createdAt: jobData.createdAt,
+        updatedAt: jobData.updatedAt,
+        admin,
+        applicationCount
+      });
+    }
 
     res.json({
       success: true,
@@ -172,31 +151,36 @@ router.post('/', authenticateToken, async (req, res) => {
       });
     }
 
-    const result = await pool.query(
-      `INSERT INTO jobpostings (title, description, requirements, department, adminid, deadline, status, createdat, updatedat)
-       VALUES ($1, $2, $3, $4, $5, $6, 'active', NOW(), NOW())
-       RETURNING jobid, title, description, requirements, department, deadline, status, createdat, updatedat`,
-      [title, description, JSON.stringify(requirements), department, req.user.userId, deadline]
-    );
+    const jobData = {
+      title,
+      description,
+      requirements,
+      department,
+      adminId: req.user.userId,
+      deadline: new Date(deadline),
+      status: 'active',
+      createdAt: new Date(),
+      updatedAt: new Date()
+    };
 
-    const job = result.rows[0];
+    const docRef = await db.collection('jobs').add(jobData);
 
-    logger.info(`Job created: ${job.jobid} by ${req.user.email}`);
+    logger.info(`Job created: ${docRef.id} by ${req.user.email}`);
 
     res.status(201).json({
       success: true,
       statusCode: 201,
       data: {
         job: {
-          jobId: job.jobid,
-          title: job.title,
-          description: job.description,
-          requirements: JSON.parse(job.requirements),
-          department: job.department,
-          deadline: job.deadline,
-          status: job.status,
-          createdAt: job.createdat,
-          updatedAt: job.updatedat
+          jobId: docRef.id,
+          title,
+          description,
+          requirements,
+          department,
+          deadline: jobData.deadline,
+          status: jobData.status,
+          createdAt: jobData.createdAt,
+          updatedAt: jobData.updatedAt
         }
       },
       message: 'Job created successfully'
@@ -218,20 +202,9 @@ router.get('/:jobId', async (req, res) => {
   try {
     const { jobId } = req.params;
 
-    const result = await pool.query(
-      `SELECT j.jobid, j.title, j.description, j.requirements, j.department,
-              j.deadline, j.status, j.createdat, j.updatedat,
-              u.firstname as adminfirstname, u.lastname as adminlastname,
-              COUNT(a.applicationid) as applicationcount
-       FROM jobpostings j
-       LEFT JOIN users u ON j.adminid = u.userid
-       LEFT JOIN applications a ON j.jobid = a.jobid
-       WHERE j.jobid = $1
-       GROUP BY j.jobid, u.firstname, u.lastname`,
-      [jobId]
-    );
+    const doc = await db.collection('jobs').doc(jobId).get();
 
-    if (result.rows.length === 0) {
+    if (!doc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -240,27 +213,41 @@ router.get('/:jobId', async (req, res) => {
       });
     }
 
-    const job = result.rows[0];
+    const jobData = doc.data();
+
+    // Get admin details
+    let admin = { firstName: '', lastName: '' };
+    if (jobData.adminId) {
+      const adminDoc = await db.collection('users').doc(jobData.adminId).get();
+      if (adminDoc.exists) {
+        const adminData = adminDoc.data();
+        admin = {
+          firstName: adminData.firstName || '',
+          lastName: adminData.lastName || ''
+        };
+      }
+    }
+
+    // Get application count
+    const applicationsSnapshot = await db.collection('applications').where('jobId', '==', jobId).get();
+    const applicationCount = applicationsSnapshot.size;
 
     res.json({
       success: true,
       statusCode: 200,
       data: {
         job: {
-          jobId: job.jobid,
-          title: job.title,
-          description: job.description,
-          requirements: JSON.parse(job.requirements || '[]'),
-          department: job.department,
-          deadline: job.deadline,
-          status: job.status,
-          createdAt: job.createdat,
-          updatedAt: job.updatedat,
-          admin: {
-            firstName: job.adminfirstname,
-            lastName: job.adminlastname
-          },
-          applicationCount: parseInt(job.applicationcount)
+          jobId: doc.id,
+          title: jobData.title,
+          description: jobData.description,
+          requirements: jobData.requirements || [],
+          department: jobData.department,
+          deadline: jobData.deadline,
+          status: jobData.status,
+          createdAt: jobData.createdAt,
+          updatedAt: jobData.updatedAt,
+          admin,
+          applicationCount
         }
       },
       message: 'Job details retrieved successfully'
@@ -294,12 +281,9 @@ router.patch('/:jobId', authenticateToken, async (req, res) => {
     }
 
     // Get current job to check ownership
-    const jobCheck = await pool.query(
-      'SELECT adminid FROM jobpostings WHERE jobid = $1',
-      [jobId]
-    );
+    const jobDoc = await db.collection('jobs').doc(jobId).get();
 
-    if (jobCheck.rows.length === 0) {
+    if (!jobDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -308,7 +292,9 @@ router.patch('/:jobId', authenticateToken, async (req, res) => {
       });
     }
 
-    if (req.user.role === 'hiring_manager' && jobCheck.rows[0].adminid !== req.user.userId) {
+    const jobData = jobDoc.data();
+
+    if (req.user.role === 'hiring_manager' && jobData.adminId !== req.user.userId) {
       return res.status(403).json({
         success: false,
         statusCode: 403,
@@ -317,36 +303,26 @@ router.patch('/:jobId', authenticateToken, async (req, res) => {
       });
     }
 
-    // Build update query
-    const updateFields = [];
-    const params = [];
-    let paramIndex = 1;
+    // Build update object
+    const updateData = {};
 
-    if (updates.title) {
-      updateFields.push(`title = $${paramIndex}`);
-      params.push(updates.title);
-      paramIndex++;
+    if (updates.title !== undefined) {
+      updateData.title = updates.title;
     }
 
-    if (updates.description) {
-      updateFields.push(`description = $${paramIndex}`);
-      params.push(updates.description);
-      paramIndex++;
+    if (updates.description !== undefined) {
+      updateData.description = updates.description;
     }
 
-    if (updates.requirements) {
-      updateFields.push(`requirements = $${paramIndex}`);
-      params.push(JSON.stringify(updates.requirements));
-      paramIndex++;
+    if (updates.requirements !== undefined) {
+      updateData.requirements = updates.requirements;
     }
 
-    if (updates.department) {
-      updateFields.push(`department = $${paramIndex}`);
-      params.push(updates.department);
-      paramIndex++;
+    if (updates.department !== undefined) {
+      updateData.department = updates.department;
     }
 
-    if (updates.deadline) {
+    if (updates.deadline !== undefined) {
       const deadlineDate = new Date(updates.deadline);
       if (deadlineDate <= new Date()) {
         return res.status(400).json({
@@ -356,12 +332,10 @@ router.patch('/:jobId', authenticateToken, async (req, res) => {
           message: 'Deadline must be in the future'
         });
       }
-      updateFields.push(`deadline = $${paramIndex}`);
-      params.push(updates.deadline);
-      paramIndex++;
+      updateData.deadline = new Date(updates.deadline);
     }
 
-    if (updates.status) {
+    if (updates.status !== undefined) {
       const validStatuses = ['active', 'closed'];
       if (!validStatuses.includes(updates.status)) {
         return res.status(400).json({
@@ -371,12 +345,10 @@ router.patch('/:jobId', authenticateToken, async (req, res) => {
           message: 'Invalid status value'
         });
       }
-      updateFields.push(`status = $${paramIndex}`);
-      params.push(updates.status);
-      paramIndex++;
+      updateData.status = updates.status;
     }
 
-    if (updateFields.length === 0) {
+    if (Object.keys(updateData).length === 0) {
       return res.status(400).json({
         success: false,
         statusCode: 400,
@@ -385,12 +357,9 @@ router.patch('/:jobId', authenticateToken, async (req, res) => {
       });
     }
 
-    updateFields.push(`updatedat = NOW()`);
+    updateData.updatedAt = new Date();
 
-    const query = `UPDATE jobpostings SET ${updateFields.join(', ')} WHERE jobid = $${paramIndex} RETURNING *`;
-    params.push(jobId);
-
-    const result = await pool.query(query, params);
+    await db.collection('jobs').doc(jobId).update(updateData);
 
     logger.info(`Job updated: ${jobId} by ${req.user.email}`);
 
@@ -399,14 +368,14 @@ router.patch('/:jobId', authenticateToken, async (req, res) => {
       statusCode: 200,
       data: {
         job: {
-          jobId: result.rows[0].jobid,
-          title: result.rows[0].title,
-          description: result.rows[0].description,
-          requirements: JSON.parse(result.rows[0].requirements || '[]'),
-          department: result.rows[0].department,
-          deadline: result.rows[0].deadline,
-          status: result.rows[0].status,
-          updatedAt: result.rows[0].updatedat
+          jobId,
+          title: updateData.title || jobData.title,
+          description: updateData.description || jobData.description,
+          requirements: updateData.requirements || jobData.requirements,
+          department: updateData.department || jobData.department,
+          deadline: updateData.deadline || jobData.deadline,
+          status: updateData.status || jobData.status,
+          updatedAt: updateData.updatedAt
         }
       },
       message: 'Job updated successfully'
@@ -439,12 +408,9 @@ router.delete('/:jobId', authenticateToken, async (req, res) => {
     }
 
     // Check if job exists
-    const jobCheck = await pool.query(
-      'SELECT jobid FROM jobpostings WHERE jobid = $1',
-      [jobId]
-    );
+    const jobDoc = await db.collection('jobs').doc(jobId).get();
 
-    if (jobCheck.rows.length === 0) {
+    if (!jobDoc.exists) {
       return res.status(404).json({
         success: false,
         statusCode: 404,
@@ -454,7 +420,7 @@ router.delete('/:jobId', authenticateToken, async (req, res) => {
     }
 
     // Delete job
-    await pool.query('DELETE FROM jobpostings WHERE jobid = $1', [jobId]);
+    await db.collection('jobs').doc(jobId).delete();
 
     logger.info(`Job deleted: ${jobId} by ${req.user.email}`);
 
@@ -481,70 +447,69 @@ router.get('/search', async (req, res) => {
     const { q, department, experience, location, page = 1, limit = 10 } = req.query;
     const offset = (page - 1) * limit;
 
-    let query = `
-      SELECT j.jobid, j.title, j.description, j.requirements, j.department,
-             j.deadline, j.status, j.createdat,
-             u.firstname as adminfirstname, u.lastname as adminlastname,
-             COUNT(a.applicationid) as applicationcount
-      FROM jobpostings j
-      LEFT JOIN users u ON j.adminid = u.userid
-      LEFT JOIN applications a ON j.jobid = a.jobid
-      WHERE j.status = 'active' AND j.deadline > NOW()
-    `;
-    const params = [];
-    let paramIndex = 1;
+    let query = db.collection('jobs').where('status', '==', 'active');
+    let countQuery = db.collection('jobs').where('status', '==', 'active');
 
-    if (q) {
-      query += ` AND (j.title ILIKE $${paramIndex} OR j.description ILIKE $${paramIndex} OR j.requirements ILIKE $${paramIndex})`;
-      params.push(`%${q}%`);
-      paramIndex++;
-    }
-
+    // Apply filters
     if (department) {
-      query += ` AND j.department = $${paramIndex}`;
-      params.push(department);
-      paramIndex++;
+      query = query.where('department', '==', department);
+      countQuery = countQuery.where('department', '==', department);
     }
-
-    query += ` GROUP BY j.jobid, u.firstname, u.lastname ORDER BY j.createdat DESC LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`;
-    params.push(limit, offset);
-
-    const result = await pool.query(query, params);
 
     // Get total count
-    let countQuery = 'SELECT COUNT(*) FROM jobpostings j WHERE j.status = \'active\' AND j.deadline > NOW()';
-    const countParams = [];
-    let countParamIndex = 1;
-
-    if (q) {
-      countQuery += ` AND (j.title ILIKE $${countParamIndex} OR j.description ILIKE $${countParamIndex} OR j.requirements ILIKE $${countParamIndex})`;
-      countParams.push(`%${q}%`);
-      countParamIndex++;
-    }
-
-    if (department) {
-      countQuery += ` AND j.department = $${countParamIndex}`;
-      countParams.push(department);
-    }
-
-    const countResult = await pool.query(countQuery, countParams);
-    const totalJobs = parseInt(countResult.rows[0].count);
+    const countSnapshot = await countQuery.get();
+    const totalJobs = countSnapshot.size;
     const totalPages = Math.ceil(totalJobs / limit);
 
-    const jobs = result.rows.map(job => ({
-      jobId: job.jobid,
-      title: job.title,
-      description: job.description,
-      requirements: JSON.parse(job.requirements || '[]'),
-      department: job.department,
-      deadline: job.deadline,
-      createdAt: job.createdat,
-      admin: {
-        firstName: job.adminfirstname,
-        lastName: job.adminlastname
-      },
-      applicationCount: parseInt(job.applicationcount)
-    }));
+    // Apply sorting
+    query = query.orderBy('createdAt', 'desc');
+
+    // Apply pagination
+    query = query.limit(parseInt(limit)).offset(offset);
+
+    const snapshot = await query.get();
+
+    const jobs = [];
+    for (const doc of snapshot.docs) {
+      const jobData = doc.data();
+
+      // Filter by search query if provided
+      if (q) {
+        const searchText = `${jobData.title} ${jobData.description} ${JSON.stringify(jobData.requirements)}`.toLowerCase();
+        if (!searchText.includes(q.toLowerCase())) {
+          continue;
+        }
+      }
+
+      // Get admin details
+      let admin = { firstName: '', lastName: '' };
+      if (jobData.adminId) {
+        const adminDoc = await db.collection('users').doc(jobData.adminId).get();
+        if (adminDoc.exists) {
+          const adminData = adminDoc.data();
+          admin = {
+            firstName: adminData.firstName || '',
+            lastName: adminData.lastName || ''
+          };
+        }
+      }
+
+      // Get application count
+      const applicationsSnapshot = await db.collection('applications').where('jobId', '==', doc.id).get();
+      const applicationCount = applicationsSnapshot.size;
+
+      jobs.push({
+        jobId: doc.id,
+        title: jobData.title,
+        description: jobData.description,
+        requirements: jobData.requirements || [],
+        department: jobData.department,
+        deadline: jobData.deadline,
+        createdAt: jobData.createdAt,
+        admin,
+        applicationCount
+      });
+    }
 
     res.json({
       success: true,
@@ -588,78 +553,78 @@ router.get('/:jobId/analytics', authenticateToken, async (req, res) => {
       });
     }
 
-    // Check job ownership for hiring managers
-    if (req.user.role === 'hiring_manager') {
-      const jobCheck = await pool.query(
-        'SELECT adminid FROM jobpostings WHERE jobid = $1',
-        [jobId]
-      );
+    // Check if job exists and get job data
+    const jobDoc = await db.collection('jobs').doc(jobId).get();
 
-      if (jobCheck.rows.length === 0) {
-        return res.status(404).json({
-          success: false,
-          statusCode: 404,
-          error: 'JOB_NOT_FOUND',
-          message: 'Job not found'
-        });
-      }
-
-      if (jobCheck.rows[0].adminid !== req.user.userId) {
-        return res.status(403).json({
-          success: false,
-          statusCode: 403,
-          error: 'INSUFFICIENT_PERMISSIONS',
-          message: 'You can only view analytics for jobs you created'
-        });
-      }
+    if (!jobDoc.exists) {
+      return res.status(404).json({
+        success: false,
+        statusCode: 404,
+        error: 'JOB_NOT_FOUND',
+        message: 'Job not found'
+      });
     }
 
-    // Get application statistics
-    const statsResult = await pool.query(
-      `SELECT
-        COUNT(*) as total_applications,
-        COUNT(CASE WHEN status = 'pending' THEN 1 END) as pending_applications,
-        COUNT(CASE WHEN status = 'shortlisted' THEN 1 END) as shortlisted_applications,
-        COUNT(CASE WHEN status = 'rejected' THEN 1 END) as rejected_applications,
-        COUNT(CASE WHEN status = 'interview_scheduled' THEN 1 END) as interview_scheduled_applications,
-        AVG(aiscore) as average_ai_score,
-        MIN(aiscore) as min_ai_score,
-        MAX(aiscore) as max_ai_score
-       FROM applications WHERE jobid = $1`,
-      [jobId]
-    );
+    const jobData = jobDoc.data();
 
-    const stats = statsResult.rows[0];
+    // Check job ownership for hiring managers
+    if (req.user.role === 'hiring_manager' && jobData.adminId !== req.user.userId) {
+      return res.status(403).json({
+        success: false,
+        statusCode: 403,
+        error: 'INSUFFICIENT_PERMISSIONS',
+        message: 'You can only view analytics for jobs you created'
+      });
+    }
+
+    // Get all applications for this job
+    const applicationsSnapshot = await db.collection('applications').where('jobId', '==', jobId).get();
+    const applications = applicationsSnapshot.docs.map(doc => doc.data());
+
+    // Calculate application statistics
+    const totalApplications = applications.length;
+    const pendingApplications = applications.filter(app => app.status === 'pending').length;
+    const shortlistedApplications = applications.filter(app => app.status === 'shortlisted').length;
+    const rejectedApplications = applications.filter(app => app.status === 'rejected').length;
+    const interviewScheduledApplications = applications.filter(app => app.status === 'interview_scheduled').length;
+
+    // Calculate AI score statistics
+    const aiScores = applications.map(app => app.aiScore || 0).filter(score => score > 0);
+    const averageAIScore = aiScores.length > 0 ? aiScores.reduce((sum, score) => sum + score, 0) / aiScores.length : 0;
+    const minAIScore = aiScores.length > 0 ? Math.min(...aiScores) : 0;
+    const maxAIScore = aiScores.length > 0 ? Math.max(...aiScores) : 0;
 
     // Get daily application trends (last 30 days)
-    const trendsResult = await pool.query(
-      `SELECT DATE(submitteddate) as date, COUNT(*) as count
-       FROM applications
-       WHERE jobid = $1 AND submitteddate >= NOW() - INTERVAL '30 days'
-       GROUP BY DATE(submitteddate)
-       ORDER BY DATE(submitteddate)`,
-      [jobId]
-    );
+    const thirtyDaysAgo = new Date();
+    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
 
-    const trends = trendsResult.rows.map(row => ({
-      date: row.date,
-      count: parseInt(row.count)
-    }));
+    const trendsMap = new Map();
+
+    applications.forEach(app => {
+      if (app.submittedDate && app.submittedDate.toDate() >= thirtyDaysAgo) {
+        const date = app.submittedDate.toDate().toISOString().split('T')[0]; // YYYY-MM-DD format
+        trendsMap.set(date, (trendsMap.get(date) || 0) + 1);
+      }
+    });
+
+    const applicationTrends = Array.from(trendsMap.entries())
+      .map(([date, count]) => ({ date, count }))
+      .sort((a, b) => a.date.localeCompare(b.date));
 
     res.json({
       success: true,
       statusCode: 200,
       data: {
         analytics: {
-          totalApplications: parseInt(stats.total_applications),
-          pendingApplications: parseInt(stats.pending_applications),
-          shortlistedApplications: parseInt(stats.shortlisted_applications),
-          rejectedApplications: parseInt(stats.rejected_applications),
-          interviewScheduledApplications: parseInt(stats.interview_scheduled_applications),
-          averageAIScore: parseFloat(stats.average_ai_score) || 0,
-          minAIScore: parseFloat(stats.min_ai_score) || 0,
-          maxAIScore: parseFloat(stats.max_ai_score) || 0,
-          applicationTrends: trends
+          totalApplications,
+          pendingApplications,
+          shortlistedApplications,
+          rejectedApplications,
+          interviewScheduledApplications,
+          averageAIScore: parseFloat(averageAIScore.toFixed(2)),
+          minAIScore,
+          maxAIScore,
+          applicationTrends
         }
       },
       message: 'Job analytics retrieved successfully'
